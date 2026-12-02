@@ -1,18 +1,19 @@
-"""Custom tools for Neural Shields (agents that detect and mitigate cyber threats).
+"""Custom tools for the CS471 intelligence analysis agent.
 
-Seam under test: the typed tool contract AND side-effect-aware dispatch. A
-threat-response agent has two very different kinds of action - LOOKING at
-telemetry (safe, parallelizable, cacheable) and CHANGING the system to contain a
-threat (must be sequenced, never cached). fairlib encodes that difference in one
-declared attribute per tool: side_effect. Getting this taxonomy to fit a real
-detect-then-mitigate loop is exactly what this capstone probes.
+The agent reads a scenario (reporting from several sources) and gives a
+determination. These tools support that job by doing the parts that should be
+consistent and rule-based instead of left to a small model's judgment:
 
-You implement these by subclassing AbstractTool from the outside - never by
-editing fairlib. The example below is a READ_ONLY detector; a MUTATING responder
-is sketched underneath. Replace both with your real effectors.
+  - assess_source   : how reliable is a source, from its description
+  - rate_confidence : what confidence level does the evidence support
+
+Every tool here only reads its input and returns an answer, so all of them are
+READ_ONLY. Nothing changes the outside world, which means the framework is free
+to run or cache them. You implement tools by subclassing AbstractTool from the
+outside - never by editing fairlib.
 """
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fairlib import ToolRegistry, SafeCalculatorTool
 from fairlib.core.errors import ToolInvocationError
 from fairlib.core.interfaces.tools import (
@@ -22,70 +23,153 @@ from fairlib.core.interfaces.tools import (
     ToolOutput,
 )
 
-class ThreatVerdict(ToolOutput):
-    """Structured result of scanning one line of telemetry."""
-    suspicious: bool
-    reason: str
+
+# ---------------------------------------------------------------------------
+# Tool 1: assess_source
+# ---------------------------------------------------------------------------
+
+class SourceAssessment(ToolOutput):
+    """Structured reliability rating for one source."""
+    reliability: str  # HIGH, MEDIUM, or LOW
+    rationale: str
 
     def render(self) -> str:
-        flag = "SUSPICIOUS" if self.suspicious else "clean"
-        return f"{flag}: {self.reason}"
+        return f"{self.reliability} reliability: {self.rationale}"
 
 
-class LogLineScannerTool(AbstractTool):
-    """Classify a single log line as suspicious or clean.
+class AssessSourceTool(AbstractTool):
+    """Rate a source's reliability from a short description of it.
 
-    READ_ONLY: it only inspects its input. That declaration is what lets the
-    framework run detectors in parallel and cache them - the privileged class.
-    Swap the toy keyword check for your real detection logic / model call.
+    This is a keyword heuristic, not real source vetting. Low-reliability
+    markers win over high ones, so "unverified official statement" rates LOW.
     """
 
-    name = "scan_log_line"
+    name = "assess_source"
     description = (
-        "Inspect one line of system or network telemetry and decide whether it "
-        "looks like a cyber threat. Input is the raw log line."
+        "Rate how reliable one source is. Input is a short description of the "
+        "source, for example 'plant operator, firsthand' or 'anonymous forum "
+        "post'. Returns HIGH, MEDIUM, or LOW reliability."
     )
     input_schema = StringInput
-    output_schema = ThreatVerdict
+    output_schema = SourceAssessment
     side_effect = SideEffect.READ_ONLY
 
-    _MARKERS = ("failed password", "sqlmap", "/etc/shadow", "powershell -enc")
+    _LOW = (
+        "unreliable", "unverified", "anonymous", "unnamed", "rumor",
+        "hearsay", "secondhand", "social media", "forum", "unconfirmed",
+    )
+    _HIGH = (
+        "firsthand", "official", "records", "log", "sensor", "audit",
+        "verified", "government", "reliable",
+    )
 
-    async def acall(self, tool_input: StringInput) -> ThreatVerdict:
-        try:
-            line = tool_input.input.lower()
-        except Exception as exc:  # noqa: BLE001 - re-raised as the typed tool error
+    async def acall(self, tool_input: StringInput) -> SourceAssessment:
+        text = (tool_input.input or "").strip().lower()
+        if not text:
             raise ToolInvocationError(
-                f"could not scan log line: {exc}", tool_name=self.name
-            ) from exc
-        hit = next((m for m in self._MARKERS if m in line), None)
-        if hit:
-            return ThreatVerdict(suspicious=True, reason=f"matched indicator '{hit}'")
-        return ThreatVerdict(suspicious=False, reason="no known indicators")
+                "source description was empty", tool_name=self.name
+            )
+
+        low_hit = next((m for m in self._LOW if m in text), None)
+        if low_hit:
+            return SourceAssessment(
+                reliability="LOW",
+                rationale=f"matched weak-source indicator '{low_hit}'. "
+                "Do not rely on it for a key judgment without corroboration.",
+            )
+
+        high_hit = next((m for m in self._HIGH if m in text), None)
+        if high_hit:
+            return SourceAssessment(
+                reliability="HIGH",
+                rationale=f"matched strong-source indicator '{high_hit}'.",
+            )
+
+        return SourceAssessment(
+            reliability="MEDIUM",
+            rationale="no clear indicators either way. Treat with caution.",
+        )
 
 
-# The mitigation half of the loop is where side_effect earns its keep. A tool
-# that quarantines a host CHANGES the world, so it declares MUTATING - the
-# framework then refuses to run it in parallel or cache it. Sketch:
-#
-#   class QuarantineInput(BaseModel):
-#       host_id: str
-#
-#   class QuarantineTool(AbstractTool):
-#       name = "quarantine_host"
-#       description = "Isolate a host from the network to contain a threat."
-#       input_schema = QuarantineInput
-#       output_schema = TextResult
-#       side_effect = SideEffect.MUTATING     # never parallel, never cached
-#       async def acall(self, tool_input: QuarantineInput) -> TextResult:
-#           ...
-#
-# FINDING to watch for: if the READ_ONLY / MUTATING / EXTERNAL taxonomy cannot
-# cleanly classify a real action your capstone needs (e.g. a "dry-run" mitigation
-# that mutates a sandbox but not production), report it to the FAIR Lab team -
-# that is the seam talking.
+# ---------------------------------------------------------------------------
+# Tool 2: rate_confidence
+# ---------------------------------------------------------------------------
+
+class ConfidenceInput(BaseModel):
+    """Counts that describe the evidence behind ONE determination."""
+    reliable_sources: int = Field(
+        ge=0,
+        description="Reliable sources that directly support the determination.",
+    )
+    unverified_sources: int = Field(
+        ge=0,
+        description="Unverified or weak sources that support the determination.",
+    )
+    conflicts: int = Field(
+        ge=0,
+        description="Reliable reports that contradict the determination.",
+    )
+
+
+class ConfidenceRating(ToolOutput):
+    """Confidence level the evidence supports."""
+    confidence: str  # low, moderate, or high
+    rationale: str
+
+    def render(self) -> str:
+        return f"{self.confidence}: {self.rationale}"
+
+
+class RateConfidenceTool(AbstractTool):
+    """Turn evidence counts into a low / moderate / high confidence level.
+
+    Simple rule of thumb (edit to match your class rubric):
+      high     - 3+ reliable sources and no conflicts
+      moderate - 2+ reliable sources and at most 1 conflict
+      low      - everything else
+    Unverified sources never raise confidence.
+    """
+
+    name = "rate_confidence"
+    description = (
+        "Get the confidence level (low, moderate, or high) that the evidence "
+        "supports for one determination. Input is JSON with integer counts: "
+        "reliable_sources, unverified_sources, conflicts."
+    )
+    input_schema = ConfidenceInput
+    output_schema = ConfidenceRating
+    side_effect = SideEffect.READ_ONLY
+
+    async def acall(self, tool_input: ConfidenceInput) -> ConfidenceRating:
+        r = tool_input.reliable_sources
+        u = tool_input.unverified_sources
+        c = tool_input.conflicts
+
+        if r >= 3 and c == 0:
+            level = "high"
+            why = f"{r} reliable sources support it and none conflict."
+        elif r >= 2 and c <= 1:
+            level = "moderate"
+            why = f"{r} reliable sources support it, with {c} conflicting report(s)."
+        else:
+            level = "low"
+            why = (
+                f"only {r} reliable source(s) support it and there are "
+                f"{c} conflicting report(s)."
+            )
+
+        if u:
+            why += f" {u} unverified source(s) were not counted toward confidence."
+        return ConfidenceRating(confidence=level, rationale=why)
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
 
 def build_tool_registry() -> ToolRegistry:
     tools = ToolRegistry()
-    tools.register_tool(SafeCalculatorTool())
+    tools.register_tool(SafeCalculatorTool())   # counting, time spans
+    tools.register_tool(AssessSourceTool())
+    tools.register_tool(RateConfidenceTool())
     return tools
