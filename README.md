@@ -1,10 +1,10 @@
 # CS471-Agent
 
 ## Run
-Use python 3.11.9
+Use python 3.12.10
 
 ```bash
-python3 -m venv .venv 
+py -3.12 -m venv .venv 
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 cp .env.example .env
