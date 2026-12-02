@@ -1,6 +1,7 @@
 # CS471-Agent
 
 ## Run
+Use python 3.11.9
 
 ```bash
  python3 -m venv .venv && .venv\Scripts\Activate.ps1
